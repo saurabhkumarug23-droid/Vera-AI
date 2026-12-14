@@ -475,18 +475,18 @@ def get_chat(merchant_id: str):
 def healthz():
     return {
         "status": "ok",
-        "contexts_loaded": {k: len(v) for k, v in contexts.items()}
+        "uptime_seconds": int(time.time() - start_time),
+        "contexts_loaded": {k: len(v) for k, v in contexts.items()},
     }
 
 @app.get("/v1/metadata")
 def metadata():
     return {
-        "team_name": "Vera Deterministic Builders",
-        "team_members": ["Agent AntiGravity"],
-        "model": "rule-based-v5",
-        "version": "1.0.0",
-        "approach": "Deterministic Rule Engine",
-        "submitted_at": datetime.utcnow().isoformat() + "Z"
+        "team_name": "Team Alpha",
+        "team_members": ["Alice", "Bob"],
+        "model": "claude-opus-4-7",
+        "approach": "single-prompt composer with retrieval",
+        "version": "1.2.0",
     }
 
 @app.post("/v1/teardown")
