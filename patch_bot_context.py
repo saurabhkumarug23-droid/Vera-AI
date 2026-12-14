@@ -1,5 +1,6 @@
 import re
 
+
 with open("bot.py", "r") as f:
     code = f.read()
 

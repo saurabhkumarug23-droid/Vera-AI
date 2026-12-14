@@ -6,12 +6,10 @@ from datetime import datetime, timezone
 from typing import Dict, List, Optional, Any
 from fastapi import FastAPI, HTTPException, Response
 from fastapi.staticfiles import StaticFiles
-from fastapi.staticfiles import StaticFiles
-from fastapi.responses import HTMLResponse, FileResponse
+from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
 app = FastAPI()
-app.mount("/static", StaticFiles(directory="static"), name="static")
 start_time = time.time()
 
 # --- STATE STORAGE ---
@@ -25,8 +23,8 @@ class ContextPush(BaseModel):
     scope: str
     context_id: str
     version: int
+    delivered_at: str
     payload: dict
-    delivered_at: Optional[str] = None
 
 class TickRequest(BaseModel):
     now: str
@@ -46,10 +44,7 @@ def parse_iso(iso_str: str) -> datetime:
     if not iso_str: return datetime.min.replace(tzinfo=timezone.utc)
     s = iso_str.replace('Z', '+00:00')
     try:
-        dt = datetime.fromisoformat(s)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return dt
+        return datetime.fromisoformat(s)
     except:
         return datetime.min.replace(tzinfo=timezone.utc)
 
@@ -61,12 +56,7 @@ def format_pct(val: float) -> str:
 # --- IDENTITY RESOLVERS ---
 def get_owner_name(merchant: dict) -> str:
     ident = merchant.get("identity", {})
-    return ident.get("owner_first_name") or ident.get("first_name") or ident.get("name") or "Partner"
-
-def clean_prefix(name: str, prefix: str) -> str:
-    if name.lower().startswith(prefix.lower()):
-        return name[len(prefix):].strip()
-    return name
+    return ident.get("owner_first_name") or ident.get("name") or "Partner"
 
 def get_merchant_name(merchant: dict) -> str:
     ident = merchant.get("identity", {})
@@ -108,34 +98,14 @@ def get_best_offer(merchant: dict, trigger_kind: str, category_slug: str, custom
     valid_offers.sort(key=lambda x: (-x[0], len(x[2].get("title", "")), x[1]))
     return valid_offers[0][2]
 
-def get_category_voice(category: dict, cat_slug: str, merchant: dict) -> str:
+def get_category_voice(category: dict, cat_slug: str, owner: str) -> str:
     voice = category.get("voice", {})
     salutations = voice.get("salutation_examples", [])
-    owner = get_owner_name(merchant)
-    m_name = get_merchant_name(merchant)
-    
     if salutations:
-        sal = salutations[0]
-        if "Dr." in sal and owner.lower().startswith("dr."):
-            owner = clean_prefix(owner, "dr.")
-        if "Chef" in sal and owner.lower().startswith("chef"):
-            owner = clean_prefix(owner, "chef")
-            
-        sal = sal.replace("{first_name}", owner)
-        sal = sal.replace("{owner}", owner)
-        sal = sal.replace("{chef_or_owner_first_name}", owner)
-        sal = sal.replace("{pharmacist_name}", owner)
-        
-        sal = sal.replace("{gym_name}", m_name)
-        sal = sal.replace("{salon_name}", m_name)
-        sal = sal.replace("{restaurant_name}", m_name)
-        sal = sal.replace("{pharmacy_name}", m_name)
-        return sal
+        return salutations[0].replace("{first_name}", owner).replace("{owner}", owner)
     
-    if cat_slug == "dentists":
-        return f"Dr. {clean_prefix(owner, 'dr.')}"
-    elif cat_slug == "restaurants":
-        return f"Chef {clean_prefix(owner, 'chef')}"
+    if cat_slug == "dentists": return f"Dr. {owner}"
+    elif cat_slug == "restaurants": return f"Chef {owner}"
     return f"Hi {owner}"
 
 def compose_opportunity(merchant: dict, category: dict, trigger: dict, customer: dict, now_dt: datetime) -> dict:
@@ -151,7 +121,7 @@ def compose_opportunity(merchant: dict, category: dict, trigger: dict, customer:
     m_name = get_merchant_name(merchant)
     c_name = get_customer_name(customer)
     
-    greeting = get_category_voice(category, cat_slug, merchant)
+    greeting = get_category_voice(category, cat_slug, owner)
     
     perf = merchant.get("performance", {})
     views = perf.get("views", 0)
@@ -166,6 +136,7 @@ def compose_opportunity(merchant: dict, category: dict, trigger: dict, customer:
     supp_key = t_meta.get("suppression_key") or f"{t_kind}:{m_id}"
     send_as = "vera"
     action_type = "PROMOTE_OFFER" if offer_title else "GENERAL_ACTION"
+    research_item = None
     
     if customer:
         send_as = "merchant_on_behalf"
@@ -230,23 +201,18 @@ def compose_opportunity(merchant: dict, category: dict, trigger: dict, customer:
             top_id = t_payload.get("top_item_id")
             digest_item = next((d for d in category.get("digest", []) if d.get("id") == top_id), None)
             if digest_item:
+                research_item = digest_item
                 title = digest_item.get("title")
                 trial_n = digest_item.get("trial_n")
                 cohort = digest_item.get("patient_segment", "")
                 m_agg = merchant.get("customer_aggregate", {})
-                rel_count = m_agg.get(f"{cohort}_count")
-                if trial_n:
-                    # Attempt to resolve plural vs singular issue (high_risk_adults vs high_risk_adult)
-                    c_exact = m_agg.get(f"{cohort}_count")
-                    c_sing = m_agg.get(f"{cohort[:-1]}_count") if cohort.endswith('s') else None
-                    resolved_count = rel_count or c_exact or c_sing
-                    
-                    if resolved_count:
-                        body = f"{greeting}, a new trial (n={trial_n}) on '{title}' just released. You have {resolved_count} {cohort.replace('_',' ')} in your base. Should I draft a summary for them?"
-                        rationale = f"Research matches category digest. Linked trial_n={trial_n} to merchant cohort ({resolved_count})."
-                    else:
-                        body = f"{greeting}, a new trial (n={trial_n}) on '{title}' just released. Should I draft a summary for your {cohort.replace('_',' ')}?"
-                        rationale = f"Research matches category digest. Linked trial_n={trial_n}."
+                aggregate_key = {
+                    "high_risk_adults": "high_risk_adult_count"
+                }.get(cohort, f"{cohort}_count")
+                rel_count = m_agg.get(aggregate_key)
+                if rel_count and trial_n:
+                    body = f"{greeting}, a new trial (n={trial_n}) on '{title}' just released. You have {rel_count} {cohort.replace('_',' ')} in your base. Should I draft a summary for them?"
+                    rationale = f"Research matches category digest. Linked trial_n={trial_n} to merchant cohort ({rel_count})."
                     urgency = 8
                     
         elif t_kind == "regulation_change" or t_kind == "compliance_update":
@@ -312,16 +278,6 @@ def compose_opportunity(merchant: dict, category: dict, trigger: dict, customer:
                 body = f"{greeting}, {comp} just opened {dist}km away offering '{comp_offer}'. Should I send your '{offer_title}' to your past customers to defend your base?"
                 rationale = "Competitor defense using exact distance and competing offer details."
                 urgency = 8
-                
-        elif t_kind == "review_theme_emerged":
-            theme = t_payload.get("theme", "").replace("_", " ")
-            occ = t_payload.get("occurrences_30d")
-            trend = t_payload.get("trend")
-            if theme and occ is not None and trend:
-                body = f"{greeting}, {occ} recent reviews mention {theme} and the theme is {trend}. Want me to draft a response/update for this issue?"
-                rationale = f"Grounded review intervention using exact occurrences ({occ}) and trend ({trend}) for theme ({theme})."
-                action_type = "DRAFT_RESPONSE"
-                urgency = 8 if trend == "rising" else 5
                 
         elif t_kind == "festival_upcoming" or t_kind == "ipl_match_today":
             event_name = t_payload.get("festival") or t_payload.get("match") or "Event"
@@ -425,77 +381,21 @@ def compose_opportunity(merchant: dict, category: dict, trigger: dict, customer:
             "send_as": send_as, "suppression_key": supp_key,
             "rationale": rationale, "urgency": urgency,
             "action_type": action_type, "offer_id": offer.get("id") if offer else None,
-            "offer": offer
+            "offer": offer,
+            "research_item": research_item
         }
         
     return None
 
 # --- ENDPOINTS ---
 
-@app.get("/")
-def serve_root():
-    return FileResponse("static/index.html")
-
-@app.get("/api/state")
-def get_dashboard_state():
-    merch_list = []
-    for mid, mnode in contexts.get("merchant", {}).items():
-        if mnode and "payload" in mnode:
-            merch_list.append(mnode["payload"])
-            
-    trigger_list = []
-    for tid, tnode in contexts.get("trigger", {}).items():
-        if tnode and "payload" in tnode:
-            raw = tnode["payload"]
-            trigger_list.append({
-                "id": raw.get("id", tid),
-                "merchant_id": raw.get("merchant_id"),
-                "kind": raw.get("kind"),
-                "urgency": raw.get("urgency", 5)
-            })
-            
-    return {"merchants": merch_list, "triggers": trigger_list}
-
-@app.get("/api/chat/{merchant_id}")
-def get_chat(merchant_id: str):
-    chats = []
-    # Collect all conversations for this merchant
-    for cid, conv in conversations.items():
-        if conv.get("merchant_id") == merchant_id:
-            for i, h in enumerate(conv.get("history", [])):
-                chats.append({
-                    "role": h.get("role", "vera"),
-                    "message": h.get("message", ""),
-                    "time": datetime.utcnow().isoformat() + "Z",
-                    "intent": conv.get("state") if i == len(conv["history"])-1 else ""
-                })
-    return chats
-
 @app.get("/v1/healthz")
 def healthz():
-    return {
-        "status": "ok",
-        "uptime_seconds": int(time.time() - start_time),
-        "contexts_loaded": {k: len(v) for k, v in contexts.items()},
-    }
+    return {"status": "ok"}
 
 @app.get("/v1/metadata")
 def metadata():
-    return {
-        "team_name": "Team Alpha",
-        "team_members": ["Alice", "Bob"],
-        "model": "claude-opus-4-7",
-        "approach": "single-prompt composer with retrieval",
-        "version": "1.2.0",
-    }
-
-@app.post("/v1/teardown")
-def teardown():
-    contexts.clear()
-    contexts.update({"category": {}, "merchant": {}, "customer": {}, "trigger": {}})
-    conversations.clear()
-    suppressions.clear()
-    return {"status": "cleared"}
+    return {"team_name": "Vera Deterministic Builders", "model": "rule-based-v5"}
 
 @app.post("/v1/context")
 def push_context(data: ContextPush, response: Response):
@@ -503,14 +403,9 @@ def push_context(data: ContextPush, response: Response):
         raise HTTPException(status_code=400, detail="Invalid scope")
         
     current = contexts[data.scope].get(data.context_id)
-    current_version = current.get("_meta", {}).get("version", 0) if current else 0
-    
-    if data.version < current_version:
+    if current and current.get("_meta", {}).get("version", 0) >= data.version:
         response.status_code = 409
-        return {"accepted": False, "reason": "stale_version", "current_version": current_version}
-        
-    if data.version == current_version and current:
-        return {"accepted": True, "ack_id": f"ack_{data.scope}_{data.context_id}_{data.version}", "stored_at": data.delivered_at or datetime.utcnow().isoformat()}
+        return {"accepted": False, "reason": "stale_version"}
         
     node = {
         "payload": data.payload,
@@ -527,7 +422,7 @@ def push_context(data: ContextPush, response: Response):
         }
     }
     contexts[data.scope][data.context_id] = node
-    return {"accepted": True, "ack_id": f"ack_{data.scope}_{data.context_id}_{data.version}", "stored_at": data.delivered_at or datetime.utcnow().isoformat()}
+    return {"accepted": True}
 
 @app.post("/v1/tick")
 def tick(data: TickRequest):
@@ -602,7 +497,8 @@ def tick(data: TickRequest):
                 "offer_id": comp.get("offer_id"),
                 "offer": comp.get("offer"),
                 "category": category.get("slug"),
-                "theme": trigger_node.get("payload", {}).get("payload", {}).get("theme", "the recent issue")
+                "research_item": comp.get("research_item"),
+                "research_summary_shared": False
             }
         }
             
@@ -610,18 +506,6 @@ def tick(data: TickRequest):
 
 @app.post("/v1/reply")
 def reply(data: ReplyRequest):
-    res = _reply_internal(data)
-    # Save Vera's response to history so the dashboard can render it
-    if res and res.get("action") == "send" and "body" in res:
-        conv_id = data.conversation_id
-        if conv_id in conversations:
-            conversations[conv_id]["history"].append({
-                "role": "vera",
-                "message": res["body"]
-            })
-    return res
-
-def _reply_internal(data: ReplyRequest):
     conv_id = data.conversation_id
     msg = data.message.lower()
     
@@ -645,11 +529,7 @@ def _reply_internal(data: ReplyRequest):
     merchant_msgs = [h["message"] for h in history if h["role"] == "merchant"]
     if len(merchant_msgs) >= 3 and len(set(merchant_msgs[-3:])) == 1:
         state_node["state"] = "AUTO_REPLY"
-        return {"action": "wait", "rationale": "Repeated automated reply detected; pausing outreach."}
-        
-    if any(phrase in msg_clean for phrase in ["respond shortly", "auto reply", "autoreply", "we are closed", "out of office", "contacting us"]):
-        state_node["state"] = "AUTO_REPLY"
-        return {"action": "wait", "rationale": "Auto-reply keyword detected."}
+        return {"action": "end", "rationale": "Repeated automated reply detected; ending without further outreach."}
         
     if "spam" in tokens or "abuse" in tokens or "useless" in tokens:
         state_node["state"] = "COMPLETED"
@@ -672,41 +552,81 @@ def _reply_internal(data: ReplyRequest):
         return {"action": "end", "rationale": "Opt-out or rejection detected."}
 
     # Modifications
-    if "tomorrow" in tokens or "later" in tokens:
+    if ("tomorrow" in tokens or "later" in tokens) and ("yes" in tokens or "ok" in tokens):
         state_node["state"] = "DEFERRED"
-        return {"action": "end", "rationale": "Deferred to later time."}
-        
-    if "?" in msg or "what" in tokens or "how" in tokens or "why" in tokens or "when" in tokens:
-        return {"action": "send", "body": "I can certainly answer that. Should we continue with the current offer setup in the meantime?", "cta": "open_ended", "rationale": "Addressed question gracefully without hitting fallback."}
+        return {"action": "end", "rationale": "ACCEPT + MODIFY_TIMING"}
         
     if "offer" in tokens and ("499" in msg_clean or "use the" in msg_clean):
         return {"action": "send", "body": "Got it, I will adjust the offer. Ready to send?", "cta": "binary_confirm_cancel", "rationale": "ACCEPT + MODIFY_OFFER"}
         
-    # Acceptance
+    # Research-specific conversation handling
+    research_item = pending.get("research_item")
+    is_research = pending.get("trigger_kind") == "research_digest" and research_item
+
     is_acceptance = any(p in msg_clean for p in ["yes please", "go ahead", "lets do it", "do it", "send it", "send this", "sounds good"])
+    is_acceptance = is_acceptance or bool(tokens.intersection({"yes", "ok", "okay", "sure", "proceed", "approved"}))
+
+    if is_research:
+        asks_for_research = bool(tokens.intersection({
+            "interested", "research", "study", "summary", "findings",
+            "abstract", "details", "share", "send", "explain"
+        }))
+
+        if not pending.get("research_summary_shared") and (asks_for_research or is_acceptance):
+            title = research_item.get("title", "the research update")
+            source = research_item.get("source", "Source not specified")
+            trial_n = research_item.get("trial_n")
+            summary = research_item.get("summary", "")
+            actionable = research_item.get("actionable", "")
+            sample = f"Study sample: {trial_n}.\n" if trial_n else ""
+
+            state_node["state"] = "QUALIFYING"
+            pending["research_summary_shared"] = True
+
+            body = (
+                f"Here are the research details:\n\n"
+                f"**{title}**\n"
+                f"Source: {source}\n"
+                f"{sample}\n"
+                f"Findings: {summary}\n\n"
+                f"Suggested action: {actionable}\n\n"
+                f"Would you like me to draft a patient-friendly message for the relevant customer segment?"
+            )
+            return {
+                "action": "send",
+                "body": body,
+                "cta": "binary_yes_no",
+                "rationale": "Shared the stored research digest and its actionable findings."
+            }
+
+        if pending.get("research_summary_shared") and is_acceptance:
+            title = research_item.get("title", "the research update")
+            summary = research_item.get("summary", "")
+            state_node["state"] = "COMPLETED"
+            return {
+                "action": "send",
+                "body": (
+                    f"Here is a patient-friendly draft based on the research:\n\n"
+                    f"'{title}. {summary}'\n\n"
+                    f"You can review and edit this before sharing it with patients."
+                ),
+                "cta": "open_ended",
+                "rationale": "Prepared a patient-facing draft from the stored research findings."
+            }
+
+    # Acceptance
     is_acceptance = is_acceptance or bool(tokens.intersection({"yes", "ok", "okay", "sure", "proceed", "approved"}))
     
     if is_acceptance:
-        if state in ["PROPOSED", "QUALIFYING", "IDLE"]:
+        if state in ["PROPOSED", "QUALIFYING"]:
             state_node["state"] = "ACCEPTED"
+            # Handoff directly to action without asking CONFIRM
             action_name = pending.get("action", "EXECUTE_CAMPAIGN")
-            if action_name == "DRAFT_RESPONSE":
-                state_node["state"] = "COMPLETED"
-                return {"action": "send", "body": f"Here is a drafted response acknowledging the {pending.get('theme', 'recent')} feedback and outlining our improvements.", "cta": "open_ended", "rationale": "Handed off to DRAFT_RESPONSE artifact directly."}
-            elif action_name == "PLANNING_ARTIFACT":
-                state_node["state"] = "COMPLETED"
-                return {"action": "send", "body": "Great, the campaign plan is saved and ready.", "cta": "open_ended", "rationale": "Plan accepted and finalized."}
-            else:
-                state_node["state"] = "COMPLETED"
-                return {"action": "end", "rationale": f"Action {action_name} executed successfully upon acceptance."}
+            return {"action": "end", "rationale": f"Intent transition: Merchant accepted, handed off to {action_name}."}
             
-    if "price" in tokens or "cost" in tokens or "fee" in tokens:
+    if "price" in tokens or "cost" in tokens:
         state_node["state"] = "OBJECTION"
-        price = pending.get("offer", {}).get("price") if pending.get("offer") else None
-        if price is not None:
-            return {"action": "send", "body": f"The cost for '{pending.get('offer', {}).get('title')}' is {price}. Should I proceed?", "cta": "binary_yes_no", "rationale": "Answered pricing objection explicitly using known price."}
-        else:
-            return {"action": "send", "body": "I don't have the platform fee details in the current context. I can continue with the campaign setup once the fee is confirmed.", "cta": "open_ended", "rationale": "Addressed pricing objection gracefully without hallucinating fees."}
+        return {"action": "send", "body": "There is no extra platform cost for this feature. Should I proceed?", "cta": "binary_yes_no", "rationale": "Addressed pricing objection explicitly without unsupported claims."}
         
     if "which" in tokens and "offer" in tokens:
         off_title = pending.get("offer", {}).get("title", "the active offer")

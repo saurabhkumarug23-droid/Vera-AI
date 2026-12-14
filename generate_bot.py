@@ -138,6 +138,7 @@ def compose_opportunity(merchant: dict, category: dict, trigger: dict, customer:
     supp_key = t_meta.get("suppression_key") or f"{t_kind}:{m_id}"
     send_as = "vera"
     action_type = "PROMOTE_OFFER" if offer_title else "GENERAL_ACTION"
+    research_item = None
     
     if customer:
         send_as = "merchant_on_behalf"
@@ -202,11 +203,15 @@ def compose_opportunity(merchant: dict, category: dict, trigger: dict, customer:
             top_id = t_payload.get("top_item_id")
             digest_item = next((d for d in category.get("digest", []) if d.get("id") == top_id), None)
             if digest_item:
+                research_item = digest_item
                 title = digest_item.get("title")
                 trial_n = digest_item.get("trial_n")
                 cohort = digest_item.get("patient_segment", "")
                 m_agg = merchant.get("customer_aggregate", {})
-                rel_count = m_agg.get(f"{cohort}_count")
+                aggregate_key = {
+                    "high_risk_adults": "high_risk_adult_count"
+                }.get(cohort, f"{cohort}_count")
+                rel_count = m_agg.get(aggregate_key)
                 if rel_count and trial_n:
                     body = f"{greeting}, a new trial (n={trial_n}) on '{title}' just released. You have {rel_count} {cohort.replace('_',' ')} in your base. Should I draft a summary for them?"
                     rationale = f"Research matches category digest. Linked trial_n={trial_n} to merchant cohort ({rel_count})."
@@ -378,7 +383,8 @@ def compose_opportunity(merchant: dict, category: dict, trigger: dict, customer:
             "send_as": send_as, "suppression_key": supp_key,
             "rationale": rationale, "urgency": urgency,
             "action_type": action_type, "offer_id": offer.get("id") if offer else None,
-            "offer": offer
+            "offer": offer,
+            "research_item": research_item
         }
         
     return None
@@ -492,7 +498,9 @@ def tick(data: TickRequest):
                 "action": comp["action_type"],
                 "offer_id": comp.get("offer_id"),
                 "offer": comp.get("offer"),
-                "category": category.get("slug")
+                "category": category.get("slug"),
+                "research_item": comp.get("research_item"),
+                "research_summary_shared": False
             }
         }
             
@@ -553,8 +561,62 @@ def reply(data: ReplyRequest):
     if "offer" in tokens and ("499" in msg_clean or "use the" in msg_clean):
         return {"action": "send", "body": "Got it, I will adjust the offer. Ready to send?", "cta": "binary_confirm_cancel", "rationale": "ACCEPT + MODIFY_OFFER"}
         
-    # Acceptance
+    # Research-specific conversation handling
+    research_item = pending.get("research_item")
+    is_research = pending.get("trigger_kind") == "research_digest" and research_item
+
     is_acceptance = any(p in msg_clean for p in ["yes please", "go ahead", "lets do it", "do it", "send it", "send this", "sounds good"])
+    is_acceptance = is_acceptance or bool(tokens.intersection({"yes", "ok", "okay", "sure", "proceed", "approved"}))
+
+    if is_research:
+        asks_for_research = bool(tokens.intersection({
+            "interested", "research", "study", "summary", "findings",
+            "abstract", "details", "share", "send", "explain"
+        }))
+
+        if not pending.get("research_summary_shared") and (asks_for_research or is_acceptance):
+            title = research_item.get("title", "the research update")
+            source = research_item.get("source", "Source not specified")
+            trial_n = research_item.get("trial_n")
+            summary = research_item.get("summary", "")
+            actionable = research_item.get("actionable", "")
+            sample = f"Study sample: {trial_n}.\n" if trial_n else ""
+
+            state_node["state"] = "QUALIFYING"
+            pending["research_summary_shared"] = True
+
+            body = (
+                f"Here are the research details:\n\n"
+                f"**{title}**\n"
+                f"Source: {source}\n"
+                f"{sample}\n"
+                f"Findings: {summary}\n\n"
+                f"Suggested action: {actionable}\n\n"
+                f"Would you like me to draft a patient-friendly message for the relevant customer segment?"
+            )
+            return {
+                "action": "send",
+                "body": body,
+                "cta": "binary_yes_no",
+                "rationale": "Shared the stored research digest and its actionable findings."
+            }
+
+        if pending.get("research_summary_shared") and is_acceptance:
+            title = research_item.get("title", "the research update")
+            summary = research_item.get("summary", "")
+            state_node["state"] = "COMPLETED"
+            return {
+                "action": "send",
+                "body": (
+                    f"Here is a patient-friendly draft based on the research:\n\n"
+                    f"'{title}. {summary}'\n\n"
+                    f"You can review and edit this before sharing it with patients."
+                ),
+                "cta": "open_ended",
+                "rationale": "Prepared a patient-facing draft from the stored research findings."
+            }
+
+    # Acceptance
     is_acceptance = is_acceptance or bool(tokens.intersection({"yes", "ok", "okay", "sure", "proceed", "approved"}))
     
     if is_acceptance:
