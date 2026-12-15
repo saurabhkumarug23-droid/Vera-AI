@@ -391,11 +391,23 @@ def compose_opportunity(merchant: dict, category: dict, trigger: dict, customer:
 
 @app.get("/v1/healthz")
 def healthz():
-    return {"status": "ok"}
+    return {
+        "status": "ok",
+        "uptime_seconds": int(time.time() - start_time),
+        "contexts_loaded": {
+            scope: len(items) for scope, items in contexts.items()
+        }
+    }
 
 @app.get("/v1/metadata")
 def metadata():
-    return {"team_name": "Vera Deterministic Builders", "model": "rule-based-v5"}
+    return {
+        "team_name": "Vera Deterministic Builders",
+        "team_members": [],
+        "model": "rule-based-v5",
+        "approach": "Deterministic trigger routing with context-grounded message composition, category digest retrieval, suppression handling, and stateful multi-turn conversations",
+        "version": "1.0.0"
+    }
 
 @app.post("/v1/context")
 def push_context(data: ContextPush, response: Response):
