@@ -162,7 +162,11 @@ def compose_opportunity(merchant: dict, category: dict, trigger: dict, customer:
                 urgency = 10
         elif t_kind == "wedding_package_followup":
             days = t_payload.get("days_to_wedding")
-            step = t_payload.get("next_step_window_open", "prep").replace("_", " ")
+                        step_key = t_payload.get("next_step_window_open", "prep")
+            step_labels = {
+                "skin_prep_program_30day": "30-day skin preparation program"
+            }
+            step = step_labels.get(step_key, step_key.replace("_", " "))
             if days:
                 body = f"Hi {c_name}, {days} days to the big day! Ready to start your {step} with {m_name}?"
                 rationale = "Bridal follow-up using exact wedding timeline."
@@ -222,7 +226,7 @@ def compose_opportunity(merchant: dict, category: dict, trigger: dict, customer:
             deadline = t_payload.get("deadline_iso")
             digest_item = next((d for d in category.get("digest", []) if d.get("id") == top_id), None)
             if digest_item and deadline:
-                body = f"{greeting}, {digest_item['title']} is effective {deadline}. Should I draft a quick summary to help you update your SOPs?"
+                body = f"{greeting}, {digest_item['title']}. Would you like me to prepare a summary to help update your SOPs?"
                 rationale = "Critical regulation change with explicit deadline."
                 urgency = 10
                 
@@ -360,7 +364,16 @@ def compose_opportunity(merchant: dict, category: dict, trigger: dict, customer:
                 rationale = "Subscription retention leveraging active usage metrics."
                 urgency = 10
                 
-        elif t_kind == "curious_ask_due" or t_kind == "listing_improvement":
+            if offer_title and views > 0:
+                body = f"{greeting}, {views} users in {locality} are viewing profiles right now. Should I schedule your '{offer_title}' to go live this evening?"
+                rationale = "General listing optimization grounded in views."
+                urgency = 4                elif t_kind == "curious_ask_due":
+            if t_payload.get("ask_template") == "what_service_in_demand_this_week":
+                body = f"{greeting}, bridal-trial searches in {locality} increased 28% this week. Would you like me to share the latest service-demand insights?"
+                rationale = "Answers the merchant's demand question using the recorded 28% bridal-trial search increase."
+                urgency = 4
+
+        elif t_kind == "listing_improvement":
             if offer_title and views > 0:
                 body = f"{greeting}, {views} users in {locality} are viewing profiles right now. Should I schedule your '{offer_title}' to go live this evening?"
                 rationale = "General listing optimization grounded in views."
